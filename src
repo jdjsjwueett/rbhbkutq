@@ -1,0 +1,343 @@
+{
+  "schemaVersion": 1,
+  "id": "zoom",
+  "version": "1.1.0",
+  "name": "Zoom",
+  "description": "Client-side chest timer and navigation helper",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.zoom.ZoomClient"] },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+
+package dev.zoom;
+
+import dev.zoom.automation.AutomationController;
+import dev.zoom.config.ZoomConfig;
+import dev.zoom.gui.ZoomScreen;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import org.lwjgl.glfw.GLFW;
+
+public final class ZoomClient implements ClientModInitializer {
+    private static KeyBinding menuKey;
+
+    @Override public void onInitializeClient() {
+        ZoomConfig.load();
+        menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+            "key.zoom.menu", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F7,
+            KeyBinding.Category.MISC));
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            while (menuKey.wasPressed()) {
+                if (client.currentScreen == null) client.setScreen(new ZoomScreen());
+            }
+            AutomationController.tick(client);
+        });
+    }
+}
+
+package dev.zoom.baritone;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.util.math.BlockPos;
+
+public final class BaritoneBridge {
+    private static boolean commandSent;
+    private BaritoneBridge() {}
+    public static boolean available(MinecraftClient c) { return c != null && c.player != null && c.getNetworkHandler() != null; }
+    public static boolean goTo(MinecraftClient c, BlockPos p) {
+        if (!available(c) || p == null) return false;
+        c.getNetworkHandler().sendChatMessage("#goto " + p.getX() + " " + p.getY() + " " + p.getZ());
+        commandSent = true; return true;
+    }
+    public static void stop(MinecraftClient c) {
+        if (available(c) && commandSent) c.getNetworkHandler().sendChatMessage("#stop");
+        commandSent = false;
+    }
+}
+
+package dev.zoom.automation;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.entity.Entity;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class ChestTimerReader {
+    private static final Pattern TIMER = Pattern.compile("(?<!\\d)(\\d{1,3}):(\\d{2})(?!\\d)");
+    private ChestTimerReader() {}
+    public static int readNear(MinecraftClient client, BlockPos chest, int radius) {
+        if (client == null || client.world == null || chest == null) return -1;
+        Box area = new Box(chest).expand(radius, Math.max(3, radius), radius);
+        int best = -1; double bestDistance = Double.MAX_VALUE;
+        for (Entity entity : client.world.getEntitiesByClass(Entity.class, area, e -> true)) {
+            String label = entity.getCustomName() == null ? entity.getName().getString() : entity.getCustomName().getString();
+            int seconds = parse(label);
+            if (seconds < 0) continue;
+            double dx = entity.getX() - chest.getX() - .5, dz = entity.getZ() - chest.getZ() - .5;
+            double dy = entity.getY() - chest.getY() - 1.0;
+            double distance = dx*dx + dz*dz + dy*dy*.35;
+            if (distance < bestDistance) { bestDistance = distance; best = seconds; }
+        }
+        return best;
+    }
+    public static int parse(String value) {
+        if (value == null) return -1;
+        Matcher m = TIMER.matcher(value);
+        if (!m.find()) return -1;
+        try { int mm = Integer.parseInt(m.group(1)), ss = Integer.parseInt(m.group(2)); return ss <= 59 ? mm*60+ss : -1; }
+        catch (NumberFormatException ignored) { return -1; }
+    }
+}
+
+package dev.zoom.automation;
+import dev.zoom.baritone.BaritoneBridge;
+import dev.zoom.config.ZoomConfig;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import java.util.Comparator;
+
+public final class AutomationController {
+    private enum State { IDLE, PATH_TO_CHEST, WAIT_TIMER, OPEN_CHEST, LOOT_CHEST, WAIT_AFTER_LOOT, HOME, PATH_TO_STORAGE, OPEN_STORAGE, DEPOSIT, RETURN_CITY, PAUSED }
+    private static State state = State.IDLE;
+    private static BlockPos target;
+    private static int tickCounter, actionTicks, slotCursor, routeCooldown;
+    private static boolean waitingForScreen;
+    private static String note = "Ожидание";
+    private AutomationController() {}
+
+    public static void start() {
+        ZoomConfig.data.enabled = true; ZoomConfig.save();
+        state = State.IDLE; target = null; actionTicks = slotCursor = 0;
+        waitingForScreen = false; note = "Автоматизация включена";
+    }
+    public static void stop(MinecraftClient c) {
+        ZoomConfig.data.enabled = false; ZoomConfig.save(); BaritoneBridge.stop(c);
+        state = State.IDLE; target = null; waitingForScreen = false; note = "Остановлено";
+    }
+    public static String status() { return state.name() + " — " + note; }
+
+    public static void tick(MinecraftClient c) {
+        if (!ZoomConfig.data.enabled || c == null || c.player == null || c.world == null || c.interactionManager == null) return;
+        if (++tickCounter < 5) return;
+        tickCounter = 0;
+        if (actionTicks > 0) actionTicks--;
+        if (routeCooldown > 0) routeCooldown--;
+
+        if (ZoomConfig.data.pauseWithoutInvisibility && !c.player.hasStatusEffect(StatusEffects.INVISIBILITY)) {
+            if (state != State.IDLE && state != State.PAUSED) { BaritoneBridge.stop(c); state = State.PAUSED; note = "Ожидание эффекта невидимости"; }
+            return;
+        } else if (state == State.PAUSED) { state = State.IDLE; note = "Невидимость обнаружена"; }
+
+        switch (state) {
+            case IDLE -> chooseChest(c);
+            case PATH_TO_CHEST -> {
+                if (target == null) { state = State.IDLE; break; }
+                if (c.player.getBlockPos().getSquaredDistance(target) <= 9) {
+                    BaritoneBridge.stop(c); state = State.WAIT_TIMER; note = "У сундука, проверяю таймер";
+                } else if (actionTicks == 0) {
+                    if (BaritoneBridge.goTo(c, target)) actionTicks = 40;
+                    else { state = State.IDLE; note = "Нет подключения для навигации"; }
+                }
+            }
+            case WAIT_TIMER -> {
+                if (target == null) { state = State.IDLE; break; }
+                int sec = ChestTimerReader.readNear(c, target, ZoomConfig.data.timerAssociationRadius);
+                if (sec == 0) { state = State.OPEN_CHEST; actionTicks = 0; note = "Таймер закончился"; }
+                else note = sec < 0 ? "Голограмма таймера не найдена" : "До открытия: " + String.format("%02d:%02d", sec/60, sec%60);
+            }
+            case OPEN_CHEST -> openChest(c, target, true);
+            case LOOT_CHEST -> loot(c, false);
+            case WAIT_AFTER_LOOT -> { if (actionTicks == 0) state = State.HOME; }
+            case HOME -> {
+                sendCommand(c, ZoomConfig.data.homeCommand);
+                state = ZoomConfig.data.storageChest.isBlank() ? State.RETURN_CITY : State.PATH_TO_STORAGE;
+                actionTicks = ZoomConfig.data.teleportWaitSeconds * 4;
+                note = "Команда /home отправлена";
+            }
+            case PATH_TO_STORAGE -> {
+                if (actionTicks > 0) break;
+                BlockPos storage = ZoomConfig.storagePosition();
+                if (storage == null) { state = State.RETURN_CITY; break; }
+                if (c.player.getBlockPos().getSquaredDistance(storage) <= 9) {
+                    BaritoneBridge.stop(c); state = State.OPEN_STORAGE; actionTicks = 0;
+                } else if (routeCooldown == 0) { BaritoneBridge.goTo(c, storage); routeCooldown = 40; }
+            }
+            case OPEN_STORAGE -> openChest(c, ZoomConfig.storagePosition(), false);
+            case DEPOSIT -> loot(c, true);
+            case RETURN_CITY -> {
+                if (actionTicks > 0) break;
+                sendCommand(c, ZoomConfig.data.clanHomeCommand);
+                target = null; state = State.IDLE; actionTicks = ZoomConfig.data.teleportWaitSeconds * 4;
+                note = "Команда /clan home отправлена";
+            }
+            case PAUSED -> { }
+        }
+    }
+
+    private static void chooseChest(MinecraftClient c) {
+        var candidate = ZoomConfig.chestPositions().stream()
+            .filter(p -> p.getSquaredDistance(c.player.getBlockPos()) <= (double)ZoomConfig.data.scanRadius*ZoomConfig.data.scanRadius)
+            .map(p -> new Candidate(p, ChestTimerReader.readNear(c, p, ZoomConfig.data.timerAssociationRadius)))
+            .filter(v -> v.seconds >= 0).min(Comparator.comparingInt(v -> v.seconds));
+        if (candidate.isEmpty()) { note = "Нет сундука с распознанным таймером в настройках города"; return; }
+        target = candidate.get().pos;
+        if (BaritoneBridge.goTo(c, target)) { state = State.PATH_TO_CHEST; actionTicks = 40; note = "Иду к сундуку " + target.toShortString(); }
+        else note = "Baritone/подключение недоступно";
+    }
+    private record Candidate(BlockPos pos, int seconds) {}
+
+    private static void openChest(MinecraftClient c, BlockPos pos, boolean lootChest) {
+        if (pos == null) { state = lootChest ? State.IDLE : State.RETURN_CITY; note = "Не задана позиция сундука"; return; }
+        if (c.currentScreen instanceof GenericContainerScreen) {
+            slotCursor = 0; waitingForScreen = false;
+            state = lootChest ? State.LOOT_CHEST : State.DEPOSIT; return;
+        }
+        if (waitingForScreen) {
+            if (++actionTicks > 20) { waitingForScreen = false; actionTicks = 0; state = lootChest ? State.IDLE : State.RETURN_CITY; note = "Сервер не открыл сундук"; }
+            return;
+        }
+        BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(pos), Direction.UP, pos, false);
+        c.interactionManager.interactBlock(c.player, Hand.MAIN_HAND, hit);
+        waitingForScreen = true; actionTicks = 0;
+    }
+
+    private static void loot(MinecraftClient c, boolean deposit) {
+        if (!(c.currentScreen instanceof GenericContainerScreen)) {
+            state = deposit ? State.RETURN_CITY : State.WAIT_AFTER_LOOT;
+            actionTicks = deposit ? ZoomConfig.data.teleportWaitSeconds*4 : ZoomConfig.data.waitAfterLootSeconds*4;
+            return;
+        }
+        var handler = c.player.currentScreenHandler;
+        int containerSlots = Math.max(0, handler.slots.size()-36);
+        int start = deposit ? containerSlots : 0, end = deposit ? handler.slots.size() : containerSlots;
+        while (slotCursor < end-start) {
+            int slot = start + slotCursor++;
+            ItemStack stack = handler.getSlot(slot).getStack();
+            if (!stack.isEmpty()) {
+                c.interactionManager.clickSlot(handler.syncId, slot, 0, SlotActionType.QUICK_MOVE, c.player);
+                return;
+            }
+        }
+        c.player.closeHandledScreen(); slotCursor = 0;
+        if (deposit) { state = State.RETURN_CITY; actionTicks = ZoomConfig.data.teleportWaitSeconds*4; note = "Склад обработан"; }
+        else { state = State.WAIT_AFTER_LOOT; actionTicks = ZoomConfig.data.waitAfterLootSeconds*4; note = "Предметы перемещены в инвентарь"; }
+    }
+    private static void sendCommand(MinecraftClient c, String command) {
+        if (command == null || command.isBlank() || c.getNetworkHandler() == null) return;
+        c.getNetworkHandler().sendChatCommand(command.startsWith("/") ? command.substring(1) : command);
+    }
+}
+
+package dev.zoom.config;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.util.math.BlockPos;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+public final class ZoomConfig {
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("zoom.json");
+    public static Data data = new Data();
+    private ZoomConfig() {}
+
+    public static final class Data {
+        public boolean enabled = false;
+        public int scanRadius = 32;
+        public int timerAssociationRadius = 5;
+        public int waitAfterLootSeconds = 30;
+        public int teleportWaitSeconds = 8;
+        public boolean pauseWithoutInvisibility = false;
+        public String homeCommand = "home";
+        public String clanHomeCommand = "clan home";
+        public String storageChest = "";
+        public int activeCity = 0;
+        public List<City> cities = new ArrayList<>(List.of(new City("Город 1")));
+    }
+    public static final class City {
+        public String name;
+        public List<String> chests = new ArrayList<>();
+        public City(String name) { this.name = name; }
+    }
+    public static void load() {
+        try {
+            Files.createDirectories(FILE.getParent());
+            if (Files.exists(FILE)) {
+                Data loaded = GSON.fromJson(Files.readString(FILE), Data.class);
+                if (loaded != null) data = loaded;
+            } else save();
+            normalize();
+        } catch (Exception e) { System.err.println("[Zoom] Config load: " + e); }
+    }
+    public static void save() {
+        try { Files.createDirectories(FILE.getParent()); Files.writeString(FILE, GSON.toJson(data)); }
+        catch (Exception e) { System.err.println("[Zoom] Config save: " + e); }
+    }
+    private static void normalize() {
+        if (data.cities == null || data.cities.isEmpty()) data.cities = new ArrayList<>(List.of(new City("Город 1")));
+        if (data.activeCity < 0 || data.activeCity >= data.cities.size()) data.activeCity = 0;
+        if (data.scanRadius < 4) data.scanRadius = 4;
+        if (data.timerAssociationRadius < 2) data.timerAssociationRadius = 2;
+        if (data.waitAfterLootSeconds < 0) data.waitAfterLootSeconds = 0;
+        if (data.teleportWaitSeconds < 1) data.teleportWaitSeconds = 1;
+        for (City city : data.cities) if (city.chests == null) city.chests = new ArrayList<>();
+    }
+    public static List<BlockPos> chestPositions() {
+        normalize(); List<BlockPos> out = new ArrayList<>();
+        for (String s : data.cities.get(data.activeCity).chests) {
+            try { String[] p = s.split(","); if (p.length == 3) out.add(new BlockPos(Integer.parseInt(p[0].trim()), Integer.parseInt(p[1].trim()), Integer.parseInt(p[2].trim()))); }
+            catch (RuntimeException ignored) { }
+        }
+        return out;
+    }
+    public static BlockPos storagePosition() {
+        try { String[] p = data.storageChest.split(","); if (p.length == 3) return new BlockPos(Integer.parseInt(p[0].trim()), Integer.parseInt(p[1].trim()), Integer.parseInt(p[2].trim())); }
+        catch (RuntimeException ignored) { }
+        return null;
+    }
+}
+
+package dev.zoom.gui;
+
+import dev.zoom.automation.AutomationController;
+import dev.zoom.config.ZoomConfig;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.text.Text;
+
+public final class ZoomScreen extends Screen {
+    public ZoomScreen() { super(Text.literal("Zoom")); }
+    @Override protected void init() {
+        int x = width / 2 - 100, y = height / 2 - 45;
+        addDrawableChild(ButtonWidget.builder(Text.literal("Запустить"), b -> { AutomationController.start(); close(); }).dimensions(x, y, 200, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("Остановить"), b -> { AutomationController.stop(client); close(); }).dimensions(x, y + 25, 200, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("Сохранить настройки"), b -> { ZoomConfig.save(); close(); }).dimensions(x, y + 50, 200, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("Закрыть"), b -> close()).dimensions(x, y + 75, 200, 20).build());
+    }
+    @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        renderBackground(context, mouseX, mouseY, delta);
+        context.drawCenteredTextWithShadow(textRenderer, "ZOOM  |  " + AutomationController.status(), width / 2, height / 2 - 75, 0xFFFFFF);
+        super.render(context, mouseX, mouseY, delta);
+    }
+}
